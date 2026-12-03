@@ -243,39 +243,48 @@ const getWithdrawalStatus = async (req, res) => {
   }
 };
 
-// Check if course withdrawal is enabled
+// Check if course withdrawal is enabled. Reads both the master toggle
+// (`course_withdrawal_enabled`) and the admin-configured status message
+// (`withdrawal_message`) — same pattern as getCourseRegistrationStatus.
 const getWithdrawalEnabledStatus = async (req, res) => {
   try {
     const query = `
-      SELECT config_value, config_description 
-      FROM system_config 
-      WHERE config_key = 'course_withdrawal_enabled' AND is_active = true
+      SELECT config_key, config_value
+      FROM system_config
+      WHERE config_key IN ('course_withdrawal_enabled', 'withdrawal_message')
+        AND is_active = true
     `;
 
     const result = await pool.query(query);
 
-    if (result.rows.length === 0) {
-      // Default to enabled if no configuration found
+    const config = {};
+    result.rows.forEach((r) => {
+      config[r.config_key] = r.config_value;
+    });
+
+    // Master toggle missing → default enabled (fail-safe).
+    if (config.course_withdrawal_enabled === undefined) {
       return res.json({
         enabled: true,
-        message: "Course withdrawal is available"
+        message: "Course withdrawal is available",
       });
     }
 
-    const config = result.rows[0];
-    const isEnabled = config.config_value.toLowerCase() === "true";
+    const isEnabled =
+      config.course_withdrawal_enabled.toLowerCase() === "true";
 
     res.json({
       enabled: isEnabled,
-      message: isEnabled 
-        ? "Course withdrawal is available" 
-        : (config.config_description || "Course withdrawal is currently disabled by administration")
+      message: isEnabled
+        ? "Course withdrawal is available"
+        : (config.withdrawal_message ||
+            "Course withdrawal is currently disabled by administration"),
     });
   } catch (error) {
     console.error("Error checking withdrawal enabled status:", error);
-    res.status(500).json({ 
+    res.status(500).json({
       message: "Failed to check withdrawal status",
-      error: error.message 
+      error: error.message,
     });
   }
 };

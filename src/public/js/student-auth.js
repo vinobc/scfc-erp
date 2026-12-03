@@ -215,6 +215,42 @@ async function checkAndUpdateWithdrawalStatus() {
 }
 
 // Update course registration navigation item
+// Render (or clear) a system-status notice banner for the student portal.
+// Used when course registration / withdrawal is disabled so the admin-configured
+// status message is actually visible on the landing page (was previously stashed
+// on a non-clickable sidebar link via data-disabled-message and never surfaced).
+function setStudentStatusNotice(noticeId, title, message) {
+  const container = document.getElementById("student-alert-container");
+  if (!container) return;
+
+  const existing = document.getElementById(noticeId);
+  if (existing) existing.remove();
+
+  const trimmed = (message || "").trim();
+  if (!trimmed) return;
+
+  const escapeHtml = (s) =>
+    String(s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#039;");
+
+  const alert = document.createElement("div");
+  alert.id = noticeId;
+  alert.className = "alert alert-warning d-flex align-items-start mb-3";
+  alert.setAttribute("role", "alert");
+  alert.innerHTML = `
+    <i class="fas fa-info-circle me-2 mt-1"></i>
+    <div>
+      <strong>${escapeHtml(title)}</strong>
+      <div>${escapeHtml(trimmed)}</div>
+    </div>
+  `;
+  container.appendChild(alert);
+}
+
 function updateCourseRegistrationNavigation(isEnabled, message) {
   const courseRegLink = document.getElementById(
     "student-course-registration-link"
@@ -243,6 +279,8 @@ function updateCourseRegistrationNavigation(isEnabled, message) {
       Course Registration
     `;
 
+    setStudentStatusNotice("student-notice-course-registration", "", "");
+
     console.log("✅ Course registration ENABLED for students");
   } else {
     // Disable registration
@@ -263,6 +301,12 @@ function updateCourseRegistrationNavigation(isEnabled, message) {
 
     // Store the disabled message for when user tries to click
     courseRegLink.setAttribute("data-disabled-message", message);
+
+    setStudentStatusNotice(
+      "student-notice-course-registration",
+      "Course Registration",
+      message
+    );
 
     console.log("❌ Course registration DISABLED for students");
   }
@@ -297,6 +341,8 @@ function updateCourseWithdrawalNavigation(isEnabled, message) {
       Course Withdrawal
     `;
 
+    setStudentStatusNotice("student-notice-course-withdrawal", "", "");
+
     console.log("✅ Course withdrawal ENABLED for students");
   } else {
     // Disable withdrawal
@@ -317,6 +363,12 @@ function updateCourseWithdrawalNavigation(isEnabled, message) {
 
     // Store the disabled message for when user tries to click
     courseWithdrawalLink.setAttribute("data-disabled-message", message);
+
+    setStudentStatusNotice(
+      "student-notice-course-withdrawal",
+      "Course Withdrawal",
+      message
+    );
 
     console.log("❌ Course withdrawal DISABLED for students");
   }
