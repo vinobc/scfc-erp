@@ -2688,6 +2688,148 @@ exports.getConsolidatedReport = async (req, res) => {
   }
 };
 
+// For the student's self-view, compute the FULL theory section's grade picture
+// (not just the student) and return just this student's final grade. This is
+// required for correctness of class-wide rules — specifically S Consolation,
+// which needs the top-3 ranks across the class. The 1-student view can't apply
+// consolation since consolation requires ≥3 unique marks.
+//
+// Input: student's identity + their theory section coords.
+// Output: { grade, grade_hidden_reason } exactly as applyGradesToReport sets.
+//
+// For pure Theory courses, the "theory section" is just the student's slot.
+// For TEL, it's the student's theory slot (not their lab slot).
+// For Absolute courses (standalone Lab/PRJ/NC or small Theory/TEL), this helper
+// still works but returns the same grade the 1-student view would have — no
+// consolation applies in Absolute, so there's no behaviour change.
+async function computeStudentFullClassGrade({
+  enrollmentNo,
+  slot_year, semester_type, course_code,
+  theory_slot, theory_venue, theory_faculty,
+  caller_role, is_grade_published,
+}) {
+  // 1 — Full theory section roster.
+  const rosterRes = await db.query(
+    `SELECT DISTINCT sr.enrollment_number, sr.student_name, sr.program_code,
+            sc.school_short_name AS school
+     FROM student_registrations sr
+     LEFT JOIN student st ON sr.enrollment_number = st.enrollment_no
+     LEFT JOIN program p ON st.program_id = p.program_id
+     LEFT JOIN school sc ON p.school_id = sc.school_id
+     WHERE sr.slot_year = $1 AND sr.semester_type = $2
+       AND sr.course_code = $3
+       AND sr.slot_name = $4 AND sr.venue = $5 AND sr.faculty_name = $6
+       AND (sr.withdrawn IS NULL OR sr.withdrawn = false)
+     ORDER BY sr.enrollment_number`,
+    [slot_year, semester_type, course_code, theory_slot, theory_venue, theory_faculty]
+  );
+  const roster = rosterRes.rows;
+  if (roster.length === 0) return null; // can't reconstruct class — fall back to caller's logic
+
+  // 2 — Primary (theory) config.
+  const primaryConfigRes = await db.query(
+    `SELECT ac.*, c.course_name, c.course_type, c.theory, c.practical, c.credits,
+            f.name as faculty_name
+     FROM assessment_config ac
+     JOIN course c ON ac.course_code = c.course_code
+     JOIN faculty f ON ac.employee_id = f.employee_id
+     WHERE ac.slot_year = $1 AND ac.semester_type = $2
+       AND ac.course_code = $3 AND ac.slot_name = $4 AND ac.venue = $5
+       AND f.name = $6`,
+    [slot_year, semester_type, course_code, theory_slot, theory_venue, theory_faculty]
+  );
+  if (!primaryConfigRes.rows.length) return null;
+  const info = primaryConfigRes.rows[0];
+
+  // 3 — Sibling lab configs (SUMMER-tolerant, same pattern as getConsolidatedReport).
+  let allConfigs = [...primaryConfigRes.rows];
+  const enrollments = roster.map((r) => r.enrollment_number);
+  const siblingRegsRes = await db.query(
+    `SELECT DISTINCT sr.slot_name, sr.venue, sr.faculty_name
+     FROM student_registrations sr
+     WHERE sr.slot_year = $1 AND sr.semester_type = $2
+       AND sr.course_code = $3
+       AND sr.enrollment_number = ANY($4::text[])
+       AND (sr.withdrawn IS NULL OR sr.withdrawn = false)`,
+    [slot_year, semester_type, course_code, enrollments]
+  );
+  const siblingTuples = siblingRegsRes.rows.filter(
+    (t) => !(t.slot_name === theory_slot && t.venue === theory_venue && t.faculty_name === theory_faculty)
+  );
+  if (siblingTuples.length) {
+    const slotNames = siblingTuples.map((t) => t.slot_name);
+    const venues = siblingTuples.map((t) => t.venue);
+    const facultyNames = siblingTuples.map((t) => t.faculty_name);
+    const siblingConfigsRes = await db.query(
+      `SELECT ac.*, c.course_name, c.course_type, c.theory, c.practical, c.credits,
+              f.name as faculty_name
+       FROM assessment_config ac
+       JOIN course c ON ac.course_code = c.course_code
+       JOIN faculty f ON ac.employee_id = f.employee_id
+       JOIN UNNEST($4::text[], $5::text[], $6::text[]) AS t(sn, vn, fn)
+         ON  ac.venue = t.vn AND f.name = t.fn
+         AND (
+               ac.slot_name = t.sn
+            OR ',' || REPLACE(t.sn, ' ', '') || ','
+                  LIKE '%,' || REPLACE(ac.slot_name, ' ', '') || ',%'
+         )
+       WHERE ac.slot_year = $1 AND ac.semester_type = $2
+         AND ac.course_code = $3`,
+      [slot_year, semester_type, course_code, slotNames, venues, facultyNames]
+    );
+    const seenIds = new Set(allConfigs.map((c) => c.id));
+    for (const cfg of siblingConfigsRes.rows) {
+      if (!seenIds.has(cfg.id)) {
+        allConfigs.push(cfg);
+        seenIds.add(cfg.id);
+      }
+    }
+  }
+
+  // 4 — Full-class report.
+  const fullReport = await computeConsolidatedReport(allConfigs, roster);
+
+  // 5 — Grading type for this theory section (header-level; primary is THEORY).
+  const gradingResult = await computeGradingType({
+    course_type: info.course_type,
+    assessment_type: fullReport.assessment_type,
+    primary_component_type: "THEORY",
+    class_strength: roster.length,
+    slot_year, semester_type, course_code,
+    enrollment_numbers: enrollments,
+  });
+  fullReport.stats.grading_type = gradingResult.header;
+  if (gradingResult.per_student) {
+    for (const s of fullReport.students) {
+      s.grading_type = gradingResult.per_student[s.enrollment_number] || "N/A";
+    }
+  }
+
+  // 6 — Apply grades over the FULL class (consolation now sees top-3 across the whole class).
+  //     Treat caller_role as 'admin' here so computeStudentAbsoluteGrade/applyGradesToReport
+  //     doesn't gate; we apply the publish-gate ourselves at the end via the student's view.
+  applyGradesToReport({
+    report: fullReport,
+    course_type: info.course_type,
+    grading_header: gradingResult.header,
+    is_grade_published: true,  // skip internal gate; caller applies gate on the returned grade
+    caller_role: "admin",
+    view_mean: fullReport.stats.avg,
+    view_sigma: fullReport.stats.stddev_pop != null ? fullReport.stats.stddev_pop : fullReport.stats.stddev,
+  });
+
+  // 7 — Extract this student's grade.
+  const me = fullReport.students.find((s) => s.enrollment_number === enrollmentNo);
+  if (!me) return null;
+
+  // Apply the publish-gate here (replicating applyGradesToReport Phase 3 for this one student).
+  const privileged = caller_role === "admin" || caller_role === "coe";
+  if (me.grade && !privileged && !is_grade_published) {
+    return { grade: null, grade_hidden_reason: "pending_coe_publish" };
+  }
+  return { grade: me.grade, grade_hidden_reason: null };
+}
+
 // GET /marks/student/my-consolidated?slot_year=&semester_type=&course_code=&slot_name=
 // Student self-view of their consolidated marks for one course.
 // slot_name may be compound (e.g. "L5+L6, L31+L32" for SUMMER labs) — decompose
@@ -2859,6 +3001,66 @@ exports.getMyConsolidatedReport = async (req, res) => {
       caller_role: req.userRole,
       per_student_relative_stats: stuRelativeStats,
     });
+
+    // Full-class override for S Consolation (and any other class-wide rule).
+    // The 1-student compute above can't apply S Consolation because it needs
+    // the top-3 unique marks across the whole class. Recompute over the full
+    // theory section and override this student's grade with the class-aware
+    // result. Only matters for Relative; for Absolute the result is identical.
+    //
+    // We use the student's own registration for the theory section coords.
+    // For pure Theory: reg.reg_slot_name / reg.venue / info.faculty_name
+    //                  IS the theory section (component_type='THEORY' primary).
+    // For TEL: the theory section is parsed out of stuRelativeStats[enrollmentNo]
+    //          (the fetchTelLabViewRelativeStats helper already resolves it).
+    try {
+      let theorySlot = null, theoryVenue = null, theoryFaculty = null;
+      const psEntry = stuRelativeStats && stuRelativeStats[enrollmentNo];
+      if (psEntry && psEntry.classKey) {
+        // classKey format: "slot|venue|faculty"
+        const parts = psEntry.classKey.split("|");
+        if (parts.length >= 3) {
+          theorySlot = parts[0];
+          theoryVenue = parts[1];
+          theoryFaculty = parts.slice(2).join("|"); // faculty name could contain '|' theoretically
+        }
+      }
+      // Fallback for pure Theory: use the student's own registration slot,
+      // which IS the theory section since there's no lab for course_type='T'.
+      if (!theorySlot && info.component_type === "THEORY" && info.course_type === "T") {
+        theorySlot = reg.reg_slot_name;
+        theoryVenue = reg.venue;
+        theoryFaculty = info.faculty_name;
+      }
+      if (theorySlot && theoryVenue && theoryFaculty) {
+        const full = await computeStudentFullClassGrade({
+          enrollmentNo,
+          slot_year, semester_type, course_code,
+          theory_slot: theorySlot,
+          theory_venue: theoryVenue,
+          theory_faculty: theoryFaculty,
+          caller_role: req.userRole,
+          is_grade_published: stuIsGradePub,
+        });
+        if (full) {
+          // Override the 1-student report's grade with the class-aware result.
+          // For Absolute students this is a no-op (same letter); for Relative
+          // consolation awardees, their A becomes S correctly.
+          if (report.students[0]) {
+            report.students[0].grade = full.grade;
+            if (full.grade_hidden_reason) {
+              report.students[0].grade_hidden_reason = full.grade_hidden_reason;
+            } else {
+              delete report.students[0].grade_hidden_reason;
+            }
+          }
+        }
+      }
+    } catch (overrideErr) {
+      // Don't break the whole response if the full-class fetch fails — fall
+      // back to the 1-student result. Log for diagnosis.
+      console.error("Full-class grade override failed; falling back to 1-student result:", overrideErr);
+    }
 
     return res.status(200).json({
       course: {
