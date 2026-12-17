@@ -2853,13 +2853,19 @@ exports.getMyConsolidatedReport = async (req, res) => {
     const enrollmentNo = stuRes.rows[0].enrollment_no;
 
     // Resolve student's registration for this course/slot to identify faculty and venue.
+    // Also pull the faculty's employee_id so downstream checks (publish gate,
+    // display) use the specific faculty the student clicked, not whichever
+    // config happened to come first in the configs result set.
     const regRes = await db.query(
-      `SELECT sr.faculty_name, sr.venue, sr.slot_name AS reg_slot_name, sr.student_name, sr.program_code,
-              sc.school_short_name AS school
+      `SELECT sr.faculty_name, sr.venue, sr.slot_name AS reg_slot_name,
+              sr.student_name, sr.program_code,
+              sc.school_short_name AS school,
+              f.employee_id AS reg_employee_id
        FROM student_registrations sr
        LEFT JOIN student st ON sr.enrollment_number = st.enrollment_no
        LEFT JOIN program p ON st.program_id = p.program_id
        LEFT JOIN school sc ON p.school_id = sc.school_id
+       LEFT JOIN faculty f ON f.name = sr.faculty_name
        WHERE sr.enrollment_number = $1
          AND sr.slot_year = $2 AND sr.semester_type = $3
          AND sr.course_code = $4
@@ -2982,14 +2988,14 @@ exports.getMyConsolidatedReport = async (req, res) => {
     });
 
     // Grade-publish gate: student never bypasses — always subject to publish state.
-    // Use the student's own registration (reg.reg_slot_name / reg.venue) and the
-    // config's employee_id, since that's the (course, slot, faculty) their
-    // registration binds them to.
+    // Use the student's OWN registration tuple (reg.*), not info.* which could
+    // be a sibling config's faculty. For TEL students registered under
+    // different theory and lab faculty, info might point to the wrong one.
     const stuIsGradePub = await isGradePublished({
       slot_year,
       semester_type,
       course_code,
-      employee_id: info.employee_id,
+      employee_id: reg.reg_employee_id != null ? reg.reg_employee_id : info.employee_id,
       slot_name: reg.reg_slot_name,
       venue: reg.venue,
     });
@@ -3072,7 +3078,11 @@ exports.getMyConsolidatedReport = async (req, res) => {
         credits: info.credits,
         slot_name: reg.reg_slot_name,
         venue: reg.venue,
-        faculty_name: info.faculty_name,
+        // Faculty displayed should match the slot the student clicked, not
+        // whichever config happened to come first in configRes. For TEL
+        // students registered under different theory and lab faculty, info
+        // might point to the wrong one.
+        faculty_name: reg.faculty_name,
         slot_year,
         semester_type,
       },
